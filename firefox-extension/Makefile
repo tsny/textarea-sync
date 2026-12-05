@@ -13,6 +13,7 @@ EXTENSION_FILES := \
 	manifest.json \
 	background.js \
 	content.js \
+	merge.js \
 	gist.js \
 	document-storage.js \
 	popup.html \
@@ -51,8 +52,10 @@ test:
 	node ../extension-shared/gist.test.mjs
 	node ../extension-shared/background.test.mjs
 	node ../extension-shared/popup-form.test.mjs
+	node ../extension-shared/merge.test.mjs
 	node --check background.js
 	node --check content.js
+	node --check merge.js
 	node --check gist.js
 	node --check popup-form.js
 	node --check popup.js

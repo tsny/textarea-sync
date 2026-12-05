@@ -10,6 +10,7 @@ const sharedFiles = [
   'content.js',
   'document-storage.js',
   'gist.js',
+  'merge.js',
   'popup.css',
   'popup-form.js',
   'popup.html',

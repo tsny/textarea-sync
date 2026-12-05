@@ -1,5 +1,6 @@
 (() => {
   const extensionApi = globalThis.browser ?? globalThis.chrome
+  const {findIncomingBlocks, mergeText} = globalThis.TextareaMerge
   let timer
   let lastSentUrl = ''
   let githubPrompt
@@ -15,11 +16,14 @@
   let lastGistSaveAt = 0
   let remotePollTimer
   let nextRemotePollAt = 0
+  // The Gist copy this tab's text was last in step with: the base for merges.
+  let syncedBaseUrl = ''
   let extensionDetached = false
   const DETACHED_MESSAGE = 'Textarea Sync was updated. Reload this page to keep syncing.'
   const AUTO_SAVE_DELAY = 3000
   const MIN_AUTO_SAVE_INTERVAL = 30000
   const REMOTE_POLL_INTERVAL = 30000
+  const MERGE_TOAST_DURATION = 6000
   const INDENT = '  '
 
   // Each setting hides one textarea.my menu item and defaults to on.
@@ -109,7 +113,7 @@
     refreshActionsSaveButton()
   }
 
-  function showToast(message) {
+  function showToast(message, duration = 2500) {
     if (!toastHost) {
       toastHost = document.createElement('div')
       const shadow = toastHost.attachShadow({mode: 'closed'})
@@ -146,7 +150,7 @@
     text.textContent = message
     text.dataset.hidden = 'false'
     clearTimeout(toastTimer)
-    toastTimer = setTimeout(() => { text.dataset.hidden = 'true' }, 2500)
+    toastTimer = setTimeout(() => { text.dataset.hidden = 'true' }, duration)
   }
 
   async function autoSaveDocument() {
@@ -155,6 +159,9 @@
 
     autoSaveInFlight = true
     try {
+      // Pull in another device's edits first so this save cannot overwrite
+      // them. A merge changes the text, which schedules the next save.
+      if (await checkRemoteDocument() === 'merged') return
       const localResponse = await sendMessage({
         type: 'save-current',
         url: location.href,
@@ -173,6 +180,7 @@
         actionsDocumentNameInput.value = syncedDocumentName
       }
       lastGistSaveAt = Date.now()
+      syncedBaseUrl = response.url || syncedBaseUrl
       setDocumentDirty(false)
       showToast(`Saved ${syncedDocumentName}`)
     } catch (error) {
@@ -183,23 +191,81 @@
   }
 
   async function pollRemoteDocument() {
-    if (extensionDetached || !syncedDocumentName || documentIsDirty ||
-        autoSaveInFlight || document.hidden) return
+    if (extensionDetached || !syncedDocumentName || autoSaveInFlight || document.hidden) return
+    return checkRemoteDocument({isStale: () => autoSaveInFlight})
+  }
 
+  // Reads the synced document from the Gist. When another device saved a
+  // newer copy, an unedited tab loads it, and an edited one merges it in.
+  // Resolves to 'loaded', 'merged' or undefined when nothing changed.
+  async function checkRemoteDocument({isStale = () => false} = {}) {
+    if (extensionDetached || !syncedDocumentName) return
     const response = await sendMessage({
       type: 'refresh-gist-document',
       documentName: syncedDocumentName,
     })
-    if (!response?.ok || !response.document) return
-    // The document may have been edited or saved while the Gist was being read.
-    if (documentIsDirty || autoSaveInFlight) return
+    if (!response?.ok || !response.document || isStale()) return
     const remoteDocument = response.document
     if (remoteDocument.updatedByDeviceId === response.deviceId) return
-    if (remoteDocument.url === location.href) return
+    if (remoteDocument.url === location.href) {
+      syncedBaseUrl = remoteDocument.url
+      return
+    }
 
-    showToast(`Loaded newer ${remoteDocument.name} from another device`)
-    goToDocument(remoteDocument.url, {replace: true})
-    return true
+    if (!documentIsDirty) {
+      showToast(`Loaded newer ${remoteDocument.name} from another device`)
+      goToDocument(remoteDocument.url, {replace: true})
+      return 'loaded'
+    }
+    if (remoteDocument.url === syncedBaseUrl) return
+    return mergeRemoteDocument(remoteDocument, isStale)
+  }
+
+  async function mergeRemoteDocument(remoteDocument, isStale) {
+    const [remoteText, baseText] = await Promise.all([
+      decodeDocumentText(new URL(remoteDocument.url).hash),
+      syncedBaseUrl
+        ? decodeDocumentText(new URL(syncedBaseUrl).hash).catch(() => null)
+        : null,
+    ])
+    if (!documentArticle || isStale()) return
+
+    // Read the text only now so edits made during the fetch are kept.
+    const localText = documentArticle.textContent
+    const result = mergeText(baseText, localText, remoteText)
+    syncedBaseUrl = remoteDocument.url
+    if (result.text !== localText) replaceDocumentText(result.text, result.mapOffset)
+
+    const conflicts = result.conflicts
+      ? ` ${result.conflicts} conflict${result.conflicts === 1 ? '' : 's'} marked with <<< >>>.`
+      : ''
+    showToast(`Merged changes to ${remoteDocument.name} from another device.${conflicts}`,
+      MERGE_TOAST_DURATION)
+    return 'merged'
+  }
+
+  // Swaps the editor's text for `text`, keeping the caret on its line.
+  // textarea.my records an undo point on keydown, saves the URL on input and
+  // redoes its markdown highlighting on keyup, so the edit goes through those.
+  function replaceDocumentText(text, mapOffset) {
+    const article = documentArticle
+    const selection = getSelection()
+    let caret = null
+    if (selection?.rangeCount && article.contains(selection.focusNode)) {
+      const before = document.createRange()
+      before.selectNodeContents(article)
+      before.setEnd(selection.focusNode, selection.focusOffset)
+      caret = mapOffset(before.toString().length)
+    }
+    const key = {key: 'Unidentified', bubbles: true}
+    article.dispatchEvent(new KeyboardEvent('keydown', key))
+    article.textContent = text
+    if (caret !== null && article.firstChild) {
+      const offset = Math.min(caret, article.firstChild.length)
+      selection.setBaseAndExtent(article.firstChild, offset, article.firstChild, offset)
+    }
+    article.dispatchEvent(new InputEvent('input', {bubbles: true, inputType: 'insertReplacementText'}))
+    article.dispatchEvent(new KeyboardEvent('keyup', key))
   }
 
   // Restarting the interval lets a manual check reset the countdown.
@@ -251,6 +317,8 @@
           documentIsDirty = false
         }
         syncedDocumentName = response.name
+        // A name is found only when the Gist holds exactly this URL.
+        if (!documentIsDirty) syncedBaseUrl = location.href
         if (actionsDocumentNameInput && !actionsDocumentNameInput.matches(':focus')) {
           actionsDocumentNameInput.value = syncedDocumentName
         }
@@ -280,6 +348,10 @@
     button.disabled = true
     status.textContent = 'Saving…'
     try {
+      if (documentIsDirty && await checkRemoteDocument() === 'merged') {
+        status.textContent = 'Merged changes from another device. Review them, then save again.'
+        return
+      }
       const localResponse = await sendMessage({
         type: 'save-current',
         url: location.href,
@@ -296,6 +368,7 @@
       syncedDocumentName = response.documentName
       if (actionsDocumentNameInput) actionsDocumentNameInput.value = syncedDocumentName
       lastGistSaveAt = Date.now()
+      syncedBaseUrl = response.url || syncedBaseUrl
       setDocumentDirty(false)
       status.textContent = 'Saved.'
     } finally {
@@ -591,8 +664,8 @@
       updateLabel.textContent = checkingForUpdates
         ? 'Checking…'
         : `Check for updates (${seconds}s)`
-      updateButton.disabled = checkingForUpdates || documentIsDirty || !syncedDocumentName
-      updateButton.title = documentIsDirty ? 'Save or discard changes first' : ''
+      updateButton.disabled = checkingForUpdates || !syncedDocumentName
+      updateButton.title = documentIsDirty ? 'Newer changes will be merged into your edits' : ''
     }
 
     refreshActionsSaveButton()
@@ -792,8 +865,9 @@
       refreshUpdateButton()
       startRemotePolling()
       try {
-        const loaded = await pollRemoteDocument()
-        if (!loaded) status.textContent = 'Already up to date.'
+        const result = await checkRemoteDocument()
+        if (result === 'merged') status.textContent = 'Merged changes from another device.'
+        else if (!result) status.textContent = 'Already up to date.'
       } catch (error) {
         status.textContent = error.message
       } finally {
@@ -1072,6 +1146,8 @@
       ::highlight(ts-call) { color: #82aaff; }
       ::highlight(ts-rule) { color: transparent; }
       ::highlight(ts-heading-mark) { color: transparent; }
+      ::highlight(ts-incoming) { background-color: rgba(88, 166, 255, .14); color: #a8d1ff; }
+      ::highlight(ts-incoming-marker) { color: #58a6ff; }
       .ts-rules {
         left: 0;
         pointer-events: none;
@@ -1183,6 +1259,46 @@
       .join('\n')
   }
 
+  // Tints text merged in from another device, between its <<< and >>> lines.
+
+  function highlightIncoming() {
+    if (!globalThis.CSS?.highlights || !documentArticle) return
+    const {blocks, markers} = findIncomingBlocks(documentArticle.textContent)
+    const nodes = []
+    const starts = []
+    if (blocks.length) {
+      let offset = 0
+      const walker = document.createTreeWalker(documentArticle, NodeFilter.SHOW_TEXT)
+      while (walker.nextNode()) {
+        nodes.push(walker.currentNode)
+        starts.push(offset)
+        offset += walker.currentNode.length
+      }
+    }
+    const point = offset => {
+      let low = 0
+      let high = nodes.length - 1
+      while (low < high) {
+        const middle = (low + high + 1) >> 1
+        if (starts[middle] <= offset) low = middle
+        else high = middle - 1
+      }
+      return [nodes[low], Math.min(offset - starts[low], nodes[low].length)]
+    }
+    const toRanges = spans => spans.map(([start, end]) => {
+      const range = new Range()
+      range.setStart(...point(start))
+      range.setEnd(...point(end))
+      return range
+    })
+    const incoming = new Highlight(...toRanges(blocks))
+    incoming.priority = 1
+    const marker = new Highlight(...toRanges(markers))
+    marker.priority = 2
+    CSS.highlights.set('ts-incoming', incoming)
+    CSS.highlights.set('ts-incoming-marker', marker)
+  }
+
   function highlightCode() {
     if (!globalThis.CSS?.highlights || !documentArticle) return
     const ranges = Object.fromEntries(CODE_TOKENS.map(([name]) => [name, []]))
@@ -1226,12 +1342,14 @@
     documentArticle = document.querySelector('article')
     if (documentArticle) {
       highlightCode()
+      highlightIncoming()
       hideHeadingMarks()
       scheduleRules()
       addEventListener('resize', scheduleRules)
       document.addEventListener('selectionchange', hideHeadingMarks)
       new MutationObserver(() => {
         highlightCode()
+        highlightIncoming()
         hideHeadingMarks()
         scheduleRules()
         scheduleSave()

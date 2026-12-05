@@ -164,7 +164,7 @@ async function syncLatestToGist(requestedDocumentName) {
     },
     [GIST_URL_KEY]: result.gistUrl,
   })
-  return {...result, documentName: name}
+  return {...result, documentName: name, url: localDocument.url}
 }
 
 async function deleteGistDocument(requestedDocumentName) {
