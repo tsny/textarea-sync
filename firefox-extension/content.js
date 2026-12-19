@@ -11,6 +11,7 @@
   let documentIsDirty = false
   let autoSaveTimer
   let autoSaveInFlight = false
+  let autoSaveDueAt = 0
   let toastHost
   let toastTimer
   let lastGistSaveAt = 0
@@ -25,6 +26,12 @@
   const REMOTE_POLL_INTERVAL = 30000
   const MERGE_TOAST_DURATION = 6000
   const INDENT = '  '
+  // Remembers which synced document this tab holds, so a refresh before the
+  // next autosave, when the URL no longer matches the Gist, keeps the link.
+  const TAB_LINK_KEY = 'textareaSync.tabLink'
+  // Share of lines two documents must have in common to offer a reconnect.
+  const SIMILARITY_THRESHOLD = 0.5
+  let reconnectPrompt
 
   // Each setting hides one textarea.my menu item and defaults to on.
 
@@ -44,6 +51,8 @@
   }
   let menuItemsStyle
   let documentNameBadge
+  let documentNameText
+  let autoSaveProgress
 
   // Reloading or updating the extension orphans this script, and every later
   // sendMessage throws synchronously. Stop the timers and ask for a reload.
@@ -52,6 +61,8 @@
     extensionDetached = true
     clearTimeout(timer)
     clearTimeout(autoSaveTimer)
+    autoSaveDueAt = 0
+    refreshAutoSaveProgress()
     clearInterval(remotePollTimer)
     showToast(DETACHED_MESSAGE)
   }
@@ -98,7 +109,7 @@
 
   function applySyncedDocumentTitle() {
     if (documentNameBadge) {
-      documentNameBadge.textContent = syncedDocumentName
+      documentNameText.textContent = syncedDocumentName
       documentNameBadge.hidden = !syncedDocumentName
     }
     const title = documentIsDirty ? `* ${syncedDocumentName}` : syncedDocumentName
@@ -109,7 +120,13 @@
 
   function setDocumentDirty(dirty) {
     documentIsDirty = Boolean(dirty && syncedDocumentName)
+    if (!documentIsDirty) {
+      // Nothing is left to save, so a pending autosave would do nothing.
+      clearTimeout(autoSaveTimer)
+      autoSaveDueAt = 0
+    }
     applySyncedDocumentTitle()
+    refreshAutoSaveProgress()
     refreshActionsSaveButton()
   }
 
@@ -158,6 +175,7 @@
     if (!location.hash || location.hash === '#new') return
 
     autoSaveInFlight = true
+    refreshAutoSaveProgress()
     try {
       // Pull in another device's edits first so this save cannot overwrite
       // them. A merge changes the text, which schedules the next save.
@@ -187,6 +205,32 @@
       showToast(error.message)
     } finally {
       autoSaveInFlight = false
+      refreshAutoSaveProgress()
+    }
+  }
+
+  // The bar under the document name fills up as the autosave timer runs
+  // down, and pulses while the save is in flight.
+  function refreshAutoSaveProgress() {
+    const bar = autoSaveProgress
+    if (!bar) return
+    const remaining = autoSaveDueAt - Date.now()
+    if (autoSaveInFlight) {
+      bar.dataset.state = 'saving'
+      bar.style.transition = 'none'
+      bar.style.transform = 'scaleX(1)'
+    } else if (documentIsDirty && !extensionDetached && remaining > 0) {
+      // Every reschedule restarts the countdown, so the bar starts empty.
+      bar.dataset.state = 'counting'
+      bar.style.transition = 'none'
+      bar.style.transform = 'scaleX(0)'
+      bar.getBoundingClientRect()
+      bar.style.transition = `transform ${remaining}ms linear`
+      bar.style.transform = 'scaleX(1)'
+    } else {
+      bar.dataset.state = 'idle'
+      bar.style.transition = 'none'
+      bar.style.transform = 'scaleX(0)'
     }
   }
 
@@ -221,7 +265,7 @@
     return mergeRemoteDocument(remoteDocument, isStale)
   }
 
-  async function mergeRemoteDocument(remoteDocument, isStale) {
+  async function mergeRemoteDocument(remoteDocument, isStale, source = 'from another device') {
     const [remoteText, baseText] = await Promise.all([
       decodeDocumentText(new URL(remoteDocument.url).hash),
       syncedBaseUrl
@@ -239,7 +283,7 @@
     const conflicts = result.conflicts
       ? ` ${result.conflicts} conflict${result.conflicts === 1 ? '' : 's'} marked with <<< >>>.`
       : ''
-    showToast(`Merged changes to ${remoteDocument.name} from another device.${conflicts}`,
+    showToast(`Merged changes to ${remoteDocument.name} ${source}.${conflicts}`,
       MERGE_TOAST_DURATION)
     return 'merged'
   }
@@ -300,11 +344,195 @@
     const sinceLastSave = Date.now() - lastGistSaveAt
     const delay = Math.max(AUTO_SAVE_DELAY, MIN_AUTO_SAVE_INTERVAL - sinceLastSave)
     clearTimeout(autoSaveTimer)
+    autoSaveDueAt = Date.now() + delay
     autoSaveTimer = setTimeout(() => {
+      autoSaveDueAt = 0
       autoSaveDocument().catch(() => {
         // Autosave failures are surfaced through the toast.
-      })
+      }).finally(refreshAutoSaveProgress)
     }, delay)
+    refreshAutoSaveProgress()
+  }
+
+  function rememberTabLink() {
+    try {
+      if (!syncedDocumentName) {
+        sessionStorage.removeItem(TAB_LINK_KEY)
+        return
+      }
+      sessionStorage.setItem(TAB_LINK_KEY, JSON.stringify({
+        name: syncedDocumentName,
+        baseUrl: syncedBaseUrl,
+        url: location.href,
+      }))
+    } catch {
+      // Storage may be disabled for this site.
+    }
+  }
+
+  function readTabLink() {
+    try {
+      return JSON.parse(sessionStorage.getItem(TAB_LINK_KEY))
+    } catch {
+      return null
+    }
+  }
+
+  function linkDocument(name, baseUrl) {
+    syncedDocumentName = name
+    syncedBaseUrl = baseUrl
+    if (actionsDocumentNameInput && !actionsDocumentNameInput.matches(':focus')) {
+      actionsDocumentNameInput.value = syncedDocumentName
+    }
+  }
+
+  // Runs once the exact-URL lookup has had its chance. A refresh of this tab
+  // restores its remembered link; otherwise a recent document whose text is
+  // close to this page's is offered for reconnecting.
+  async function reconnectDocument() {
+    if (extensionDetached || syncedDocumentName) return
+    if (!location.hash || location.hash === '#new') return
+
+    const link = readTabLink()
+    if (typeof link?.name === 'string' && link.name && link.url === location.href) {
+      linkDocument(link.name, typeof link.baseUrl === 'string' ? link.baseUrl : '')
+      setDocumentDirty(location.href !== syncedBaseUrl)
+      if (documentIsDirty) scheduleAutoSave()
+      return
+    }
+    await suggestSimilarDocument()
+  }
+
+  function similarityLines(text) {
+    return text.split('\n').map(line => line.trim()).filter(Boolean)
+  }
+
+  // Dice coefficient over the documents' non-blank lines.
+  function textSimilarity(a, b) {
+    const linesA = similarityLines(a)
+    const linesB = similarityLines(b)
+    if (!linesA.length || !linesB.length) return 0
+    const counts = new Map()
+    for (const line of linesA) counts.set(line, (counts.get(line) || 0) + 1)
+    let common = 0
+    for (const line of linesB) {
+      const count = counts.get(line)
+      if (!count) continue
+      common++
+      counts.set(line, count - 1)
+    }
+    return 2 * common / (linesA.length + linesB.length)
+  }
+
+  async function suggestSimilarDocument() {
+    const text = await decodeDocumentText(location.hash).catch(() => '')
+    if (!text.trim()) return
+    const response = await sendMessage({type: 'get-recent-gist-documents'})
+    if (!response?.ok || !Array.isArray(response.documents)) return
+
+    let best = null
+    for (const candidate of response.documents) {
+      const candidateText = await decodeDocumentText(new URL(candidate.url).hash).catch(() => null)
+      if (candidateText === null) continue
+      const score = textSimilarity(text, candidateText)
+      if (score >= SIMILARITY_THRESHOLD && score > (best?.score ?? 0)) best = {...candidate, score}
+    }
+    if (best && !syncedDocumentName && !extensionDetached) showReconnectPrompt(best)
+  }
+
+  // Reconnecting merges without a base: nothing on this page is dropped, and
+  // lines that differ in the Gist copy come in marked for review.
+  async function reconnectToDocument(name) {
+    linkDocument(name, '')
+    setDocumentDirty(true)
+    const response = await sendMessage({type: 'refresh-gist-document', documentName: name})
+    if (!response?.ok) throw new Error(response?.error || 'Unable to load the document.')
+    const remoteDocument = response.document
+    if (remoteDocument && remoteDocument.url !== location.href) {
+      await mergeRemoteDocument(remoteDocument, () => false, 'from the Gist')
+    } else {
+      showToast(`Reconnected to ${name}`)
+    }
+    scheduleAutoSave()
+  }
+
+  function hideReconnectPrompt() {
+    reconnectPrompt?.remove()
+    reconnectPrompt = null
+  }
+
+  function showReconnectPrompt(match) {
+    hideReconnectPrompt()
+    const host = document.createElement('div')
+    const shadow = host.attachShadow({mode: 'closed'})
+    const style = document.createElement('style')
+    style.textContent = `
+      :host {
+        all: initial;
+        bottom: max(12px, env(safe-area-inset-bottom));
+        position: fixed;
+        right: max(12px, env(safe-area-inset-right));
+        width: min(300px, calc(100vw - 24px));
+        z-index: 2147483647;
+      }
+      aside {
+        background: #292929;
+        border: 1px solid rgba(255, 255, 255, .2);
+        border-radius: 10px;
+        box-shadow: 0 6px 24px rgba(0, 0, 0, .18);
+        color: #eee;
+        font: 14px/1.4 system-ui, sans-serif;
+        padding: 14px;
+      }
+      strong { display: block; font-size: 15px; margin-bottom: 4px; overflow-wrap: anywhere; }
+      p { margin: 0 0 12px; }
+      div { display: flex; gap: 8px; }
+      button {
+        appearance: none;
+        border: 0;
+        border-radius: 7px;
+        cursor: pointer;
+        font: 600 13px/1.2 system-ui, sans-serif;
+        min-height: 36px;
+        padding: 8px 11px;
+      }
+      button:first-child { background: #0569fa; color: #fff; }
+      button:last-child { background: transparent; color: #ccc; }
+      button:disabled { cursor: default; opacity: .6; }
+      button:focus-visible { outline: 2px solid #0569fa; outline-offset: 2px; }
+    `
+    const panel = document.createElement('aside')
+    panel.setAttribute('role', 'dialog')
+    panel.setAttribute('aria-label', 'Reconnect document')
+    const heading = document.createElement('strong')
+    heading.textContent = `Reconnect to ${match.name}?`
+    const description = document.createElement('p')
+    description.textContent = `This page isn't synced, but ${Math.round(match.score * 100)}% of its ` +
+      `lines match ${match.name}. Reconnecting merges the two; lines that differ are marked for review.`
+    const actions = document.createElement('div')
+    const reconnectButton = document.createElement('button')
+    reconnectButton.type = 'button'
+    reconnectButton.textContent = 'Reconnect'
+    const dismissButton = document.createElement('button')
+    dismissButton.type = 'button'
+    dismissButton.textContent = 'Not now'
+    actions.append(reconnectButton, dismissButton)
+    panel.append(heading, description, actions)
+    shadow.append(style, panel)
+    document.documentElement.append(host)
+    reconnectPrompt = host
+
+    reconnectButton.addEventListener('click', () => {
+      reconnectButton.disabled = true
+      dismissButton.disabled = true
+      reconnectToDocument(match.name)
+        .then(hideReconnectPrompt)
+        .catch(error => {
+          description.textContent = error.message
+          dismissButton.disabled = false
+        })
+    })
+    dismissButton.addEventListener('click', hideReconnectPrompt)
   }
 
   function loadSyncedDocumentTitle() {
@@ -317,6 +545,7 @@
           documentIsDirty = false
         }
         syncedDocumentName = response.name
+        hideReconnectPrompt()
         // A name is found only when the Gist holds exactly this URL.
         if (!documentIsDirty) syncedBaseUrl = location.href
         if (actionsDocumentNameInput && !actionsDocumentNameInput.matches(':focus')) {
@@ -929,15 +1158,40 @@
         max-width: 40vw;
         overflow: hidden;
         padding: 5px 10px 6px;
+        position: relative;
         text-overflow: ellipsis;
         white-space: nowrap;
       }
       .badge[hidden] { display: none; }
+      .progress {
+        background: #c8b48a;
+        bottom: 0;
+        height: 2px;
+        left: 0;
+        opacity: 0;
+        pointer-events: none;
+        position: absolute;
+        right: 0;
+        transform: scaleX(0);
+        transform-origin: left;
+      }
+      .progress[data-state="counting"] { opacity: .85; }
+      .progress[data-state="saving"] {
+        animation: pulse 1s ease-in-out infinite alternate;
+        opacity: .85;
+      }
+      @keyframes pulse { to { opacity: .3; } }
     `
     documentNameBadge = document.createElement('div')
     documentNameBadge.className = 'badge'
     documentNameBadge.title = 'Synced document'
+    documentNameText = document.createElement('span')
+    autoSaveProgress = document.createElement('div')
+    autoSaveProgress.className = 'progress'
+    autoSaveProgress.setAttribute('aria-hidden', 'true')
+    documentNameBadge.append(documentNameText, autoSaveProgress)
     applySyncedDocumentTitle()
+    refreshAutoSaveProgress()
     shadow.append(style, documentNameBadge)
     document.documentElement.append(host)
   }
@@ -1100,6 +1354,8 @@
     if (documentArticle?.contains(event.target)) setDocumentDirty(true)
     scheduleAutoSave()
   }, true)
+
+  addEventListener('pagehide', rememberTabLink)
 
   addEventListener('beforeunload', event => {
     if (!documentIsDirty || !syncedDocumentName) return
@@ -1333,7 +1589,9 @@
     showActionsMenu()
     showDocumentNameBadge()
     loadMenuSettings()
-    loadSyncedDocumentTitle()
+    loadSyncedDocumentTitle().then(reconnectDocument).catch(() => {
+      // The extension may have been reloaded, or the Gist is unreachable.
+    })
     new MutationObserver(applySyncedDocumentTitle).observe(document.head, {
       childList: true,
       characterData: true,
