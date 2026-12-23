@@ -167,6 +167,30 @@ async function syncLatestToGist(requestedDocumentName) {
   return {...result, documentName: name, url: localDocument.url}
 }
 
+// Saves a tab's document as the tab closes. The tab cannot merge any more,
+// so the save is skipped when another device changed the document after the
+// copy this tab started from; the edits stay in this browser's latest copy.
+async function flushGistDocument({url, title, documentName, baseUrl}) {
+  const credentials = await getGitHubCredentials()
+  if (!credentials) return {saved: false}
+  const name = normalizeDocumentName(documentName)
+  const document = documentFromUrl(url, title)
+  if (!name || !document) throw new Error('Invalid document.')
+
+  const [remote, deviceId] = await Promise.all([loadGist(credentials), getDeviceId()])
+  const current = remote.documents.find(candidate => (
+    candidate.name.toLocaleLowerCase() === name.toLocaleLowerCase()
+  ))
+  const documentUrl = `${TEXTAREA_ORIGIN}${document.path}`
+  await queueSave(document)
+  if (current && current.url !== documentUrl && current.url !== baseUrl &&
+      current.updatedByDeviceId !== deviceId) {
+    return {saved: false, conflict: true}
+  }
+  const result = await syncLatestToGist(name)
+  return {saved: true, documentName: result.documentName, url: result.url}
+}
+
 async function deleteGistDocument(requestedDocumentName) {
   const credentials = await getGitHubCredentials()
   if (!credentials) throw new Error('Connect a GitHub account first.')
@@ -390,6 +414,14 @@ function handleMessage(message, sender) {
     if (typeof senderUrl !== 'string') return {ok: false, ...senderUrl}
     return extensionApi.tabs.create({url: extensionApi.runtime.getURL('popup.html')})
       .then(() => ({ok: true}))
+      .catch(error => ({ok: false, error: error.message}))
+  }
+
+  if (message?.type === 'flush-gist-document') {
+    const senderUrl = requireTextareaSender(sender, 'Documents can be saved only from textarea.my.')
+    if (typeof senderUrl !== 'string') return {ok: false, ...senderUrl}
+    return flushGistDocument(message)
+      .then(result => ({ok: true, ...result}))
       .catch(error => ({ok: false, error: error.message}))
   }
 

@@ -264,6 +264,43 @@ assert.deepEqual(refreshedElsewhere.response, {
   error: 'Document updates are available only on textarea.my.',
 })
 
+// A closing tab's save goes through when the Gist still holds its base.
+const flushName = autoNamedSave.response.documentName
+const flushed = await sendMessage(
+  {
+    type: 'flush-gist-document',
+    url: 'https://textarea.my/#flushed',
+    title: flushName,
+    documentName: flushName,
+    baseUrl: 'https://textarea.my/#shared',
+  },
+  {url: 'https://textarea.my/#flushed'}
+)
+assert.deepEqual(flushed.response, {
+  ok: true,
+  saved: true,
+  documentName: flushName,
+  url: 'https://textarea.my/#flushed',
+})
+assert.equal(remoteDocuments.find(value => value.name === flushName).url, 'https://textarea.my/#flushed')
+
+// It is skipped when another device saved a copy this tab never saw.
+remoteDocuments = remoteDocuments.map(value => value.name === flushName
+  ? {...value, url: 'https://textarea.my/#elsewhere', updatedByDeviceId: 'OTHER', updatedAt: Date.now()}
+  : value)
+const skipped = await sendMessage(
+  {
+    type: 'flush-gist-document',
+    url: 'https://textarea.my/#stale',
+    title: flushName,
+    documentName: flushName,
+    baseUrl: 'https://textarea.my/#flushed',
+  },
+  {url: 'https://textarea.my/#stale'}
+)
+assert.deepEqual(skipped.response, {ok: true, saved: false, conflict: true})
+assert.equal(remoteDocuments.find(value => value.name === flushName).url, 'https://textarea.my/#elsewhere')
+
 const deletedName = autoNamedSave.response.documentName
 const deleted = await sendMessage({type: 'delete-gist-document', documentName: deletedName})
 assert.equal(deleted.response.ok, true)

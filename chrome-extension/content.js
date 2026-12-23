@@ -14,16 +14,26 @@
   let autoSaveDueAt = 0
   let toastHost
   let toastTimer
-  let lastGistSaveAt = 0
+  // When the oldest edit not yet saved was made, for the autosave's max wait.
+  let dirtySince = 0
+  // Gist writes left in this tab's budget, refilled over time.
+  let saveTokens
+  let saveTokensUpdatedAt = 0
   let remotePollTimer
   let nextRemotePollAt = 0
   // The Gist copy this tab's text was last in step with: the base for merges.
   let syncedBaseUrl = ''
   let extensionDetached = false
   const DETACHED_MESSAGE = 'Textarea Sync was updated. Reload this page to keep syncing.'
-  const AUTO_SAVE_DELAY = 3000
-  const MIN_AUTO_SAVE_INTERVAL = 30000
-  const REMOTE_POLL_INTERVAL = 30000
+  // Autosave runs once typing pauses, and at least this often while it goes on.
+  const AUTO_SAVE_DELAY = 2500
+  const MAX_AUTO_SAVE_WAIT = 20000
+  // GitHub allows 500 content-creating requests an hour. A budget of 10
+  // saves, refilled one per 8s, keeps bursts quick and stays under it.
+  const SAVE_BUDGET = 10
+  const SAVE_REFILL_INTERVAL = 8000
+  // Unchanged Gist reads come back 304 and cost no rate limit, so this is cheap.
+  const REMOTE_POLL_INTERVAL = 10000
   const MERGE_TOAST_DURATION = 6000
   const INDENT = '  '
   // Remembers which synced document this tab holds, so a refresh before the
@@ -32,6 +42,8 @@
   // Share of lines two documents must have in common to offer a reconnect.
   const SIMILARITY_THRESHOLD = 0.5
   let reconnectPrompt
+  saveTokens = SAVE_BUDGET
+  saveTokensUpdatedAt = Date.now()
 
   // Each setting hides one textarea.my menu item and defaults to on.
 
@@ -120,7 +132,9 @@
 
   function setDocumentDirty(dirty) {
     documentIsDirty = Boolean(dirty && syncedDocumentName)
+    if (documentIsDirty && !dirtySince) dirtySince = Date.now()
     if (!documentIsDirty) {
+      dirtySince = 0
       // Nothing is left to save, so a pending autosave would do nothing.
       clearTimeout(autoSaveTimer)
       autoSaveDueAt = 0
@@ -175,14 +189,21 @@
     if (!location.hash || location.hash === '#new') return
 
     autoSaveInFlight = true
+    let failed = false
+    clearTimeout(autoSaveTimer)
+    autoSaveDueAt = 0
+    // Edits made from here on wait for the next save.
+    dirtySince = Date.now()
     refreshAutoSaveProgress()
     try {
       // Pull in another device's edits first so this save cannot overwrite
       // them. A merge changes the text, which schedules the next save.
       if (await checkRemoteDocument() === 'merged') return
+      const savedUrl = location.href
+      spendSaveToken()
       const localResponse = await sendMessage({
         type: 'save-current',
-        url: location.href,
+        url: savedUrl,
         title: syncedDocumentName,
       })
       if (!localResponse?.ok) {
@@ -197,14 +218,17 @@
       if (actionsDocumentNameInput && !actionsDocumentNameInput.matches(':focus')) {
         actionsDocumentNameInput.value = syncedDocumentName
       }
-      lastGistSaveAt = Date.now()
       syncedBaseUrl = response.url || syncedBaseUrl
-      setDocumentDirty(false)
+      // Typing during the save left newer text that still needs saving.
+      if (location.href === savedUrl) setDocumentDirty(false)
       showToast(`Saved ${syncedDocumentName}`)
     } catch (error) {
+      // A failed save waits for the next edit rather than retrying in a loop.
+      failed = true
       showToast(error.message)
     } finally {
       autoSaveInFlight = false
+      if (documentIsDirty && !failed) scheduleAutoSave()
       refreshAutoSaveProgress()
     }
   }
@@ -339,10 +363,31 @@
     })
   }
 
+  function refillSaveTokens() {
+    const now = Date.now()
+    saveTokens = Math.min(SAVE_BUDGET,
+      saveTokens + (now - saveTokensUpdatedAt) / SAVE_REFILL_INTERVAL)
+    saveTokensUpdatedAt = now
+  }
+
+  function spendSaveToken() {
+    refillSaveTokens()
+    saveTokens = Math.max(0, saveTokens - 1)
+  }
+
+  function msUntilSaveToken() {
+    refillSaveTokens()
+    return saveTokens >= 1 ? 0 : Math.ceil((1 - saveTokens) * SAVE_REFILL_INTERVAL)
+  }
+
+  // Saves once typing pauses, at most MAX_AUTO_SAVE_WAIT after the oldest
+  // unsaved edit, and never faster than the save budget allows. A save in
+  // flight reschedules itself when it ends.
   function scheduleAutoSave() {
-    if (extensionDetached || !syncedDocumentName) return
-    const sinceLastSave = Date.now() - lastGistSaveAt
-    const delay = Math.max(AUTO_SAVE_DELAY, MIN_AUTO_SAVE_INTERVAL - sinceLastSave)
+    if (extensionDetached || !syncedDocumentName || !documentIsDirty || autoSaveInFlight) return
+    const now = Date.now()
+    const untilMaxWait = (dirtySince || now) + MAX_AUTO_SAVE_WAIT - now
+    const delay = Math.max(0, Math.min(AUTO_SAVE_DELAY, untilMaxWait), msUntilSaveToken())
     clearTimeout(autoSaveTimer)
     autoSaveDueAt = Date.now() + delay
     autoSaveTimer = setTimeout(() => {
@@ -535,6 +580,32 @@
     dismissButton.addEventListener('click', hideReconnectPrompt)
   }
 
+  // Hiding the tab is when another device is likely to pick the document up,
+  // so the pending save runs now, without waiting out the budget.
+  function flushAutoSave() {
+    if (extensionDetached || !documentIsDirty || !syncedDocumentName || autoSaveInFlight) return
+    autoSaveDocument().catch(() => {
+      // Autosave failures are surfaced through the toast.
+    })
+  }
+
+  // The page is going away, so the background does the whole save. It skips
+  // the save when another device has changed the document since this tab's
+  // copy, leaving the edits in this browser rather than overwriting.
+  function flushOnPageHide() {
+    if (extensionDetached || !documentIsDirty || !syncedDocumentName) return
+    if (!location.hash || location.hash === '#new') return
+    sendMessage({
+      type: 'flush-gist-document',
+      url: location.href,
+      title: syncedDocumentName,
+      documentName: syncedDocumentName,
+      baseUrl: syncedBaseUrl,
+    }).catch(() => {
+      // Nothing more can be done from a page that is unloading.
+    })
+  }
+
   function loadSyncedDocumentTitle() {
     return sendMessage({
       type: 'get-gist-document-title',
@@ -581,9 +652,11 @@
         status.textContent = 'Merged changes from another device. Review them, then save again.'
         return
       }
+      const savedUrl = location.href
+      spendSaveToken()
       const localResponse = await sendMessage({
         type: 'save-current',
-        url: location.href,
+        url: savedUrl,
         title: requestedName || syncedDocumentName || document.title,
       })
       if (!localResponse?.ok) {
@@ -596,9 +669,9 @@
       if (!response?.ok) throw new Error(response?.error || 'Unable to save the document.')
       syncedDocumentName = response.documentName
       if (actionsDocumentNameInput) actionsDocumentNameInput.value = syncedDocumentName
-      lastGistSaveAt = Date.now()
       syncedBaseUrl = response.url || syncedBaseUrl
-      setDocumentDirty(false)
+      if (location.href === savedUrl) setDocumentDirty(false)
+      else scheduleAutoSave()
       status.textContent = 'Saved.'
     } finally {
       button.disabled = false
@@ -1355,7 +1428,10 @@
     scheduleAutoSave()
   }, true)
 
-  addEventListener('pagehide', rememberTabLink)
+  addEventListener('pagehide', () => {
+    rememberTabLink()
+    flushOnPageHide()
+  })
 
   addEventListener('beforeunload', event => {
     if (!documentIsDirty || !syncedDocumentName) return
@@ -1624,7 +1700,8 @@
     scheduleSave(0)
     startRemotePolling()
     document.addEventListener('visibilitychange', () => {
-      if (!document.hidden) pollRemoteDocumentQuietly()
+      if (document.hidden) flushAutoSave()
+      else pollRemoteDocumentQuietly()
     })
   })
 
