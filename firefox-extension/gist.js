@@ -6,17 +6,28 @@ globalThis.TextareaGist = (() => {
   const MAX_DOCUMENTS = 10
   const MAX_PAYLOAD_LENGTH = 400000
 
-  async function apiRequest(path, {method = 'GET', body, token, fetchImpl = fetch} = {}) {
+  // The last read of each Gist and the ETag GitHub sent with it. Reads send
+  // the ETag back, and an unchanged Gist answers 304 Not Modified, which
+  // costs no rate limit and carries no body.
+  const readCache = new Map()
+
+  async function apiRequest(path, {method = 'GET', body, token, fetchImpl = fetch, cacheKey} = {}) {
+    const cached = cacheKey && readCache.get(cacheKey)
     const response = await fetchImpl(`${API_ROOT}${path}`, {
       method,
+      // GitHub marks responses cacheable for 60s; the browser's copy could be
+      // stale, so revalidation is done here instead.
+      cache: 'no-store',
       headers: {
         Accept: 'application/vnd.github+json',
         Authorization: `Bearer ${token}`,
         'X-GitHub-Api-Version': API_VERSION,
+        ...(cached ? {'If-None-Match': cached.etag} : {}),
         ...(body ? {'Content-Type': 'application/json'} : {}),
       },
       ...(body ? {body: JSON.stringify(body)} : {}),
     })
+    if (cached && response.status === 304) return cached.data
     const text = await response.text()
     let data = null
     if (text) {
@@ -32,7 +43,16 @@ globalThis.TextareaGist = (() => {
         : String(text || '').replace(/\s+/g, ' ').slice(0, 200)
       throw new Error(`GitHub request failed (${response.status})${detail ? `: ${detail}` : ''}.`)
     }
+    if (cacheKey) {
+      const etag = response.headers?.get?.('etag')
+      if (etag) readCache.set(cacheKey, {etag, data})
+      else readCache.delete(cacheKey)
+    }
     return data
+  }
+
+  function gistCacheKey(token, gistId) {
+    return `${token}\n${gistId}`
   }
 
   function normalizeDocumentName(value) {
@@ -125,7 +145,11 @@ globalThis.TextareaGist = (() => {
   }
 
   async function readGist(token, gistId, fetchImpl = fetch) {
-    const value = await apiRequest(`/gists/${encodeURIComponent(gistId)}`, {token, fetchImpl})
+    const value = await apiRequest(`/gists/${encodeURIComponent(gistId)}`, {
+      token,
+      fetchImpl,
+      cacheKey: gistCacheKey(token, gistId),
+    })
     const gist = gistSummary(value)
     const contents = value?.files?.[SYNC_FILE]?.content
     if (!gist || typeof contents !== 'string') {
@@ -153,6 +177,7 @@ globalThis.TextareaGist = (() => {
   }
 
   async function updateGist(token, gistId, documents, fetchImpl = fetch) {
+    readCache.delete(gistCacheKey(token, gistId))
     const value = await apiRequest(`/gists/${encodeURIComponent(gistId)}`, {
       method: 'PATCH',
       token,

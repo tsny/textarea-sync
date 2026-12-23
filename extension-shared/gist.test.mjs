@@ -3,6 +3,7 @@ import './gist.js'
 
 const {
   connect,
+  load,
   mergeDocuments,
   normalizeDocumentName,
   parseSyncFile,
@@ -213,5 +214,47 @@ try {
   githubError = error
 }
 assert.match(githubError.message, /GitHub request failed \(401\): Bad credentials/)
+
+
+// Reads send back the ETag of the last read; a 304 reuses that copy, and a
+// write drops it so the next read fetches the new contents.
+{
+  const credentials = {token: 'etag-token', gistId: 'gist-etag'}
+  const gistBody = documents => JSON.stringify({
+    id: 'gist-etag',
+    html_url: 'https://gist.github.com/octocat/gist-etag',
+    files: {'textarea-sync.json': {content: JSON.stringify({version: 2, documents})}},
+  })
+  const calls = []
+  const fetchImpl = async (url, options) => {
+    calls.push(options)
+    if (options.method === 'PATCH') {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        text: async () => gistBody([newDocument]),
+      }
+    }
+    if (options.headers['If-None-Match'] === '"v1"') {
+      return {ok: false, status: 304, headers: new Headers(), text: async () => ''}
+    }
+    return {ok: true, status: 200, headers: new Headers({etag: '"v1"'}), text: async () => gistBody([remoteDocument])}
+  }
+
+  const first = await load(credentials, fetchImpl)
+  assert.equal(calls[0].headers['If-None-Match'], undefined)
+  assert.equal(calls[0].cache, 'no-store')
+  const second = await load(credentials, fetchImpl)
+  assert.equal(calls[1].headers['If-None-Match'], '"v1"')
+  assert.deepEqual(second.documents, first.documents)
+
+  await replace(credentials, newDocument, fetchImpl)
+  assert.equal(calls[2].headers['If-None-Match'], '"v1"')
+  assert.equal(calls[3].method, 'PATCH')
+  assert.equal(calls[3].headers['If-None-Match'], undefined)
+  await load(credentials, fetchImpl)
+  assert.equal(calls[4].headers['If-None-Match'], undefined)
+}
 
 console.log('Shared GitHub Gist tests passed')
